@@ -47,7 +47,7 @@ pub fn parse_transfer_note(raw_text: String) -> TransferNoteResult {
             .min()
             .unwrap_or(value.len());
         let cleaned = value[..cut_at].trim();
-        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+        (!cleaned.is_empty()).then(|| normalize_transfer_note_code(cleaned))
     });
 
     match note {
@@ -67,6 +67,21 @@ pub fn parse_transfer_note(raw_text: String) -> TransferNoteResult {
 }
 
 
+
+/// Corrects a known OCR confusion in transfer-note codes: `KR07` is often
+/// recognized as `KRO7` (letter O instead of digit zero). Only the leading
+/// code token is normalized; the rest of the note is preserved.
+fn normalize_transfer_note_code(note: &str) -> String {
+    if note.get(..4).is_some_and(|code| code.eq_ignore_ascii_case("KRO7")) {
+        let mut corrected = String::with_capacity(note.len());
+        corrected.push_str("KR07");
+        corrected.push_str(&note[4..]);
+        corrected
+    } else {
+        note.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +91,18 @@ mod tests {
         let result = parse_transfer_note("Catatan Transfer BG17 tahu jabon\nPengirim test".into());
         assert_eq!(result.transfer_note.as_deref(), Some("BG17 tahu jabon"));
         assert_eq!(result.status, OcrExtractionStatus::Completed);
+    }
+
+    #[test]
+    fn corrects_ocr_kro7_to_kr07_only_at_code_prefix() {
+        let result = parse_transfer_note("Catatan Transfer KRO7 Minyak Jayakarta".into());
+        assert_eq!(result.transfer_note.as_deref(), Some("KR07 Minyak Jayakarta"));
+    }
+
+    #[test]
+    fn preserves_other_codes() {
+        let result = parse_transfer_note("Catatan Transfer KRO6 Ayam Cilebar".into());
+        assert_eq!(result.transfer_note.as_deref(), Some("KRO6 Ayam Cilebar"));
     }
 
     #[test]
