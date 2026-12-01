@@ -35,10 +35,64 @@ function compareGroupsInDisplayOrder(a: ExtractionTransaction[], b: ExtractionTr
   return groupTimestampSortValue(b) - groupTimestampSortValue(a);
 }
 
-function groupRowsInDisplayOrder(sourceRows: ExtractionTransaction[]) {
+/**
+ * CS emails represent a batch total. Their generated fee/code rows are moved to
+ * the last individual ST transfer that exactly reconciles the CS nominal.
+ * Matching is deliberately conservative: account + chronological boundary + exact
+ * integer sum are all required. Unmatched batches retain their original grouping.
+ */
+function buildCsFeePlacementMap(sourceRows: ExtractionTransaction[]) {
+  const placement = new Map<number, string>();
+  const chronological = [...sourceRows].sort((a, b) => {
+    const ta = a.transactionTimestamp ? new Date(a.transactionTimestamp).getTime() : 0;
+    const tb = b.transactionTimestamp ? new Date(b.transactionTimestamp).getTime() : 0;
+    return ta - tb || a.id - b.id;
+  });
+  const csParents = chronological.filter(row => row.flipTransactionId?.startsWith('CS') && !row.gmailMessageId.includes('::flip-component:'));
+  const transfers = chronological.filter(row => row.flipTransactionId?.startsWith('ST')
+    && !row.gmailMessageId.includes('::flip-component:')
+    && row.amount != null && Number.isSafeInteger(row.amount) && row.amount > 0
+    && !['failed', 'duplicate_review'].includes(normalizeStatus(row.status)));
+
+  for (let i = 0; i < csParents.length; i++) {
+    const cs = csParents[i];
+    const target = cs.amount;
+    const csTime = cs.transactionTimestamp ? new Date(cs.transactionTimestamp).getTime() : 0;
+    if (target == null || !Number.isSafeInteger(target) || target <= 0 || !csTime) continue;
+    const nextCsTime = csParents[i + 1]?.transactionTimestamp
+      ? new Date(csParents[i + 1].transactionTimestamp!).getTime()
+      : Number.POSITIVE_INFINITY;
+    let sum = 0;
+    const matched: ExtractionTransaction[] = [];
+    for (const transfer of transfers) {
+      const transferTime = transfer.transactionTimestamp ? new Date(transfer.transactionTimestamp).getTime() : 0;
+      if (transfer.accountEmail !== cs.accountEmail || transferTime <= csTime || transferTime >= nextCsTime) continue;
+      const nextSum = sum + (transfer.amount ?? 0);
+      if (!Number.isSafeInteger(nextSum) || nextSum > target) break;
+      sum = nextSum;
+      matched.push(transfer);
+      if (sum === target) {
+        const lastTransfer = matched[matched.length - 1];
+        const destinationGroupKey = transactionGroupKey(lastTransfer);
+        const csGroupKey = transactionGroupKey(cs);
+        for (const feeRow of sourceRows) {
+          if (transactionGroupKey(feeRow) === csGroupKey && feeRow.gmailMessageId.includes('::flip-component:')) {
+            placement.set(feeRow.id, destinationGroupKey);
+          }
+        }
+        break;
+      }
+    }
+  }
+  return placement;
+}
+
+
+function groupRowsInDisplayOrder(sourceRows: ExtractionTransaction[], feePlacementMap?: Map<number, string>) {
+  const placement = feePlacementMap ?? buildCsFeePlacementMap(sourceRows);
   const groups = new Map<string, ExtractionTransaction[]>();
   for (const row of sourceRows) {
-    const key = transactionGroupKey(row);
+    const key = placement.get(row.id) ?? transactionGroupKey(row);
     const group = groups.get(key);
     if (group) group.push(row); else groups.set(key, [row]);
   }
@@ -142,7 +196,8 @@ export default function Transactions() {
   // Pagination is performed on message groups, then flattened for rendering, so child rows
   // can never be stranded on a different page from their parent.
   // This is the single source of truth for group and child-row ordering in the UI.
-  const groupedRows = useMemo(() => groupRowsInDisplayOrder(filteredRows), [filteredRows]);
+  const csFeePlacementMap = useMemo(() => buildCsFeePlacementMap(rows), [rows]);
+  const groupedRows = useMemo(() => groupRowsInDisplayOrder(filteredRows, csFeePlacementMap), [filteredRows, csFeePlacementMap]);
   const pageCount = Math.max(1, Math.ceil(groupedRows.length / pageSize));
   const pageGroups = groupedRows.slice((page - 1) * pageSize, page * pageSize);
   const pageRows = pageGroups.flat();
@@ -199,9 +254,10 @@ export default function Transactions() {
     // Copy reverses the UI's newest-first group sequence, but never reverses rows
     // inside a Gmail group. Parent transfer stays before Kode Flip/Admin exactly as shown.
     const eligibleIds = new Set(sourceRows
-      .filter(row => !['failed', 'duplicate_review'].includes(normalizeStatus(row.status)))
+      .filter(row => !['failed', 'duplicate_review'].includes(normalizeStatus(row.status))
+        && !row.flipTransactionId?.startsWith('CS'))
       .map(row => row.id));
-    const eligible = groupRowsInDisplayOrder(sourceRows)
+    const eligible = groupRowsInDisplayOrder(sourceRows, csFeePlacementMap)
       .reverse()
       .flatMap(group => group.filter(row => eligibleIds.has(row.id)));
     const reviewCount = eligible.filter(r => normalizeStatus(r.status) === 'needs_review').length;
