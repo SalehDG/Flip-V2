@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{databases::Database, services::ocr::{run_tesseract, OcrExtractionStatus, TesseractOptions}};
 use crate::services::extraction::email_parser::parse_flip_email;
+use crate::services::extraction::flip_code_instruction::parse_flip_code_instruction;
 use super::merge::auto_merge_complementary;
 
 
@@ -415,6 +416,15 @@ fn process_one(
         }
     };
     let body = decoded_email_body(&payload);
+    // Dedicated funding-instruction template must be classified before the generic
+    // ST transfer-confirmation skip rule, because both share similar wording.
+    if let Some(instruction) = parse_flip_code_instruction(&body) {
+        create_flip_code_instruction_row(database, &item, instruction.code, instruction.review_reason.as_deref())?;
+        let connection = database.connection.lock().map_err(lock_err)?;
+        connection.execute("DELETE FROM processing_logs WHERE transaction_id=?1", params![item.id]).map_err(db_err)?;
+        connection.execute("DELETE FROM transactions WHERE id=?1", params![item.id]).map_err(db_err)?;
+        return Ok(Some(if instruction.code.is_some() { "Completed" } else { "Needs Review" }.to_string()));
+    }
     if is_flip_transfer_confirmation_email(&body) {
         // ST confirmation emails only acknowledge a transfer request and instruct
         // the sender to fund Flip. They are not ledger transactions.
@@ -508,6 +518,43 @@ fn process_one(
     }
 
     finalize_with_duplicate_check(database, &item, &parsed, &ocr.transfer_note, &ocr.raw_text, image_path, app)
+}
+
+
+
+/// Stores the calculated code from the special funding-instruction email as a
+/// standalone, copyable component row. It uses the same synthetic-key convention
+/// as Kode Flip/Admin rows created from ordinary transaction emails.
+fn create_flip_code_instruction_row(
+    database: &Database,
+    item: &PendingItem,
+    code: Option<i64>,
+    review_reason: Option<&str>,
+) -> Result<(), String> {
+    let date = item.internal_date.as_deref();
+    let is_completed = code.is_some() && date.is_some();
+    let status = if is_completed { "Completed" } else { "Needs Review" };
+    let reason = if is_completed { None } else {
+        review_reason.or(Some("Kode Flip atau tanggal email tidak tersedia; perlu pemeriksaan manual."))
+    };
+    let synthetic_message_id = format!("{}::flip-component:Kode_Flip", item.message_id);
+    let connection = database.connection.lock().map_err(lock_err)?;
+    connection.execute(
+        "INSERT OR IGNORE INTO transactions (
+            gmail_account_id, gmail_message_id, flip_transaction_id, transaction_date, transaction_timestamp,
+            recipient_name, amount, transfer_note, status, review_reason, png_path,
+            created_at, updated_at
+         ) VALUES (?1, ?2, NULL, ?3, NULL, NULL, ?4, 'Kode Flip', ?5, ?6, NULL,
+            CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        params![item.account_id, synthetic_message_id, date, code, status, reason],
+    ).map_err(db_err)?;
+    connection.execute(
+        "UPDATE transactions SET transaction_date=COALESCE(?1,transaction_date), amount=?2,
+            transfer_note='Kode Flip', status=?3, review_reason=?4, last_error=NULL,
+            updated_at=CURRENT_TIMESTAMP WHERE gmail_account_id=?5 AND gmail_message_id=?6",
+        params![date, code, status, reason, item.account_id, synthetic_message_id],
+    ).map_err(db_err)?;
+    Ok(())
 }
 
 
@@ -1001,6 +1048,20 @@ fn db_err(error: rusqlite::Error) -> String { format!("Database error: {error}")
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_instruction_email_creates_standalone_code_flip_row() {
+        let (database, path) = create_test_database();
+        let item = PendingItem { id: 1, account_id: 1, message_id: "instruction-message".to_string(), subject: None, internal_date: Some("30/11/2026".to_string()), payload_json: "{}".to_string() };
+        let body = "INFORMASI TRANSAKSI\nID Transaksi\n#ST261130194507105PIQ5H\nTujuan\nMUHAMAD ABDUL KAROM\nBank Tujuan\nBCA\nNomor Rekening Tujuan\n5765526261\nJumlah Transfer\nRp 765.000\nJumlah Transfer\nRp 765.350\nTransfer ke Bank\nMandiri\nNomor Rekening\n1570006217393\nAtas Nama\nFLIPTECH LENTERA INS";
+        let instruction = parse_flip_code_instruction(body).unwrap();
+        create_flip_code_instruction_row(&database, &item, instruction.code, instruction.review_reason.as_deref()).unwrap();
+        let connection = database.connection.lock().unwrap();
+        let row: (String, i64, String, String) = connection.query_row("SELECT transfer_note, amount, status, gmail_message_id FROM transactions WHERE gmail_message_id LIKE 'instruction-message::flip-component:%'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        assert_eq!(row, ("Kode Flip".to_string(), 350, "Completed".to_string(), "instruction-message::flip-component:Kode_Flip".to_string()));
+        drop(connection);
+        remove_test_database(database, &path);
+    }
 
     #[test]
     fn fee_components_create_code_and_admin_rows_when_admin_is_not_discounted() {
